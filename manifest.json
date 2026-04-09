@@ -1,0 +1,44 @@
+{
+  "manifest_version": 3,
+  "name": "Flow Bot",
+  "version": "1.0.0",
+  "description": "Automate image generation on Google Flow by blending images and prompts",
+  "permissions": [
+    "tabs",
+    "storage",
+    "downloads",
+    "unlimitedStorage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://labs.google/*"
+  ],
+  "background": {
+    "service_worker": "src/background.ts",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://labs.google/*"
+      ],
+      "js": [
+        "src/content.ts"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "src/popup/index.html",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
+}
