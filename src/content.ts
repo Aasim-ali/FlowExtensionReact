@@ -423,7 +423,7 @@ class FlowProvider extends AutomationProvider {
     if (customFolder) {
       const match = customFolder.match(/^(.*?)(\d+)\s*$/)
       if (match) { const prefix = match[1]; const startNum = parseInt(match[2], 10); finalFolderName = `${prefix}${startNum + imgIndex}` }
-      else { finalFolderName = imgIndex === 0 ? customFolder : `${customFolder} ${imgIndex + 1}` }
+      else { finalFolderName = `${customFolder} ${imgIndex + 1}` }
     } else { finalFolderName = `${baseName}_flow_${imgIndex + 1}_${folderKey}` }
     const filename = `${finalFolderName}/${baseName}_flow_${uniqueKey}.jpg`
     log(`📁 Will save to: ${filename}`, 'info')

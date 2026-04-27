@@ -3,10 +3,11 @@ import { db } from './lib/db-bg'
 // Background Service Worker - Tab Management & Coordination
 console.log("Backgound.js initialized.......")
 
-let flowTab: chrome.tabs.Tab | undefined
+let flowTab: number | undefined
 let isRunning = false
 let currentImageIndex = 0
 let totalImages = 0
+let promptCounts = 0
 let currentConfig: Record<string, unknown> | null = null
 
 // --- Model Fallback State ---
@@ -321,166 +322,483 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // Start Generation
 async function startGeneration(data: Record<string, unknown>, resume = false) {
-  sendLogToPopup('Catching START signal (step 1)...', 'info')
-  try {
-    if (isRunning) {
-      sendLogToPopup('⚠️ Background script is currently stuck running a previous generation! Restarting state...', 'warning')
-      isRunning = false // Force reset to recover
-    }
-    const saved = resume ? await loadProgress() : null
-    isRunning = true
-    totalImages = data.imageCount as number
-    currentImageIndex = saved ? (saved as Record<string, unknown>).currentImageIndex as number : 0
-    
-    // Safely parse aiModel without blindly calling toLowerCase
-    const aiModelTarget = typeof (data.config as Record<string, unknown>)?.aiModel === 'string'
-      ? ((data.config as Record<string, unknown>).aiModel as string).toLowerCase() : ''
-    
-    currentModelIndex = MODEL_FALLBACK_SEQUENCE.findIndex(m => m === aiModelTarget)
-    if (currentModelIndex === -1) currentModelIndex = 0
-    pendingFallbackRetry = false
-    if (data.config) currentConfig = data.config as Record<string, unknown>
-    sendLogToPopup(resume ? `▶️ Resuming from image ${currentImageIndex + 1}/${totalImages}` : '🚀 Starting generation', 'success')
-    sendProgressToPopup(currentImageIndex, totalImages)
-    await saveProgress(); await processNextImage() 
-  } catch (e) { sendLogToPopup(`❌ Error: ${(e as Error).message}`, 'error'); stopGeneration() }
-}
+  if (isRunning) return;
 
-// Tab helpers
-function waitForFlowLogin(tabId: number, timeout = 300000): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const start = Date.now()
-    const interval = setInterval(async () => {
-      try {
-        const tab = await chrome.tabs.get(tabId)
-        if (tab.url?.includes('labs.google') && !tab.url.includes('accounts.google')) { clearInterval(interval); resolve() }
-        if (Date.now() - start > timeout) { clearInterval(interval); reject(new Error('Login timeout')) }
-      } catch (e) { clearInterval(interval); reject(e) }
-      sendLogToPopup('Waiting for login', 'info')
-    }, 3000)
-  })
-}
+  const saved = resume ? await loadProgress() : null;
 
-function waitForProjectUrl(tabId: number, timeout = 30000): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const start = Date.now()
-    const interval = setInterval(async () => {
-      try {
-        const tab = await chrome.tabs.get(tabId)
-        if (tab.url?.includes(FLOW_PROJECT_PATH)) { clearInterval(interval); resolve() }
-        if (Date.now() - start > timeout) { clearInterval(interval); reject(new Error('Timeout waiting for project URL')) }
-      } catch (e) { clearInterval(interval); reject(e) }
-    }, 1000)
-  })
-}
-
-async function ensureFlowTab(): Promise<number> {
-  if (flowTab?.id) {
-    try { const tab = await chrome.tabs.get(flowTab.id); if (tab?.url?.includes('labs.google')) return flowTab.id } catch { /* gone */ }
-  }
-  const tabs = await chrome.tabs.query({ url: 'https://labs.google/*' })
-  if (tabs.length > 0 && tabs[0].id) { flowTab = tabs[0]; return flowTab.id! }
-  const newWindow = await chrome.windows.create({ url: FLOW_BASE_URL, focused: false });
-  if (newWindow && newWindow.tabs && newWindow.tabs.length > 0) {
-    flowTab = newWindow.tabs[0];
+  isRunning = true;
+  totalImages = data.imageCount as number;
+  currentImageIndex = saved ? (saved as Record<string, unknown>).currentImageIndex as number : 0;
+  
+  if (Array.isArray(data.prompts)) {
+    promptCounts = data.prompts.length;
   } else {
-    throw new Error('Failed to create new window');
+    promptCounts = 0;
   }
-  await sleep(3000);
-  return flowTab.id as number;
+
+  // Always reset model to config value on start or resume
+  const aiModelTarget = typeof (data.config as Record<string, unknown>)?.aiModel === 'string'
+      ? ((data.config as Record<string, unknown>).aiModel as string).toLowerCase() : ''
+  currentModelIndex = MODEL_FALLBACK_SEQUENCE.findIndex(
+    m => m === aiModelTarget
+  );
+  if (currentModelIndex === -1) currentModelIndex = 0; // fallback if not found
+  pendingFallbackRetry = false;
+  
+  if (data.config) {
+    currentConfig = data.config as Record<string, unknown>; // aiModel from config is always the starting model
+  }
+
+  sendLogToPopup(resume ? `▶️ Resuming from image ${currentImageIndex + 1}/${totalImages}` : '🚀 Starting generation', 'success');
+
+  // Show initial progress
+  sendProgressToPopup(currentImageIndex, totalImages);
+
+  try {
+    await saveProgress();
+    await processNextImage();
+  } catch (error) {
+    sendLogToPopup(`❌ Error: ${(error as Error).message}`, "error");
+    chrome.runtime.sendMessage({ action: "ERROR", text: (error as Error).message }).catch(() => { });
+    stopGeneration();
+  }
 }
 
-async function waitForTabReady(tabId: number, timeout = 30000): Promise<void> {
-  const start = Date.now()
-  while (Date.now() - start < timeout) {
+// ----------------------------------------------------------------------------
+// FLOW TAB MANAGEMENT
+// ----------------------------------------------------------------------------
+
+function waitForFlowLogin(tabId: number, timeout = 300000): Promise<void> { // 5 min timeout
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const interval = setInterval(async () => {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        // Back on Flow domain = login complete
+        if (tab?.url && tab.url.includes('labs.google') && !tab.url.includes('accounts.google')) {
+          clearInterval(interval);
+          resolve();
+        }
+        if (Date.now() - start > timeout) {
+          clearInterval(interval);
+          reject(new Error('Login timeout: Please log in within 5 minutes'));
+        }
+      } catch (e) {
+        clearInterval(interval);
+        reject(e);
+      }
+      sendLogToPopup("Waiting for login", "info");
+    }, 3000);
+  });
+}
+
+function waitForProjectUrl(tabId: number, timeout = 30000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+
+    const interval = setInterval(async () => {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab?.url && tab.url.includes(FLOW_PROJECT_PATH) && tab.status === 'complete') {
+          clearInterval(interval);
+          resolve(tab.url);
+        }
+        if (Date.now() - start > timeout) {
+          clearInterval(interval);
+          reject(new Error('Timeout waiting for Flow project URL'));
+        }
+      } catch (e) {
+        clearInterval(interval);
+        reject(e);
+      }
+    }, 500);
+  });
+}
+
+async function clickNewProject(tabId: number) {
+  for (let i = 0; i < 10; i++) {
     try {
-      const results = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', func: () => document.readyState })
-      if (results?.[0]?.result === 'complete') return
-    } catch { /* ignore */ }
-    await sleep(500)
+      const response = await chrome.tabs.sendMessage(tabId, { action: "CLICK_NEW_PROJECT" });
+      if (response && response.success) {
+        sendLogToPopup("✓ New project button clicked", "info");
+        return;
+      } else {
+        throw new Error(response?.error || "New project button not found");
+      }
+    } catch (err) {
+      if (i === 9) throw new Error(`Failed to click new project: ${(err as Error).message}`);
+      await sleep(500);
+    }
   }
 }
 
-async function navigateToNewProject(tabId: number): Promise<void> {
-  sendLogToPopup('🌐 Navigating to Flow...', 'info')
-  await chrome.tabs.update(tabId, { url: FLOW_BASE_URL }); await sleep(3000); await waitForTabReady(tabId, 30000); await sleep(2000)
-  const tab = await chrome.tabs.get(tabId)
-  if (tab.url?.includes('accounts.google.com') || tab.url?.includes('/signin')) {
-    sendLogToPopup('🔐 Login required...', 'warning')
-    chrome.runtime.sendMessage({ action: 'SHOW_LOGIN_MODAL' })
-    await waitForFlowLogin(tabId); chrome.runtime.sendMessage({ action: 'HIDE_LOGIN_MODAL' }); await sleep(2000); await waitForTabReady(tabId, 30000); await sleep(2000)
+async function openFlowTab() {
+  flowTab = undefined;
+  sendLogToPopup("🔧 Opening Flow tab...", "info");
+
+  const win = await chrome.windows.create({
+    url: FLOW_BASE_URL,
+    focused: false,
+  });
+  if (!win || !win.tabs || win.tabs.length === 0) throw new Error("Failed to open flow tab");
+  const tab = win.tabs[0];
+  flowTab = tab.id;
+  if (!flowTab) throw new Error("Missing tab id");
+
+  await waitForTabsReady(flowTab);
+
+  // Check for login redirect
+  const tabInfo = await chrome.tabs.get(flowTab);
+  if (tabInfo.url && (tabInfo.url.includes('accounts.google.com') || tabInfo.url.includes('/signin'))) {
+    // Bring tab to front so user can log in
+    chrome.tabs.update(flowTab, { active: true });
+    sendLogToPopup("⚠️ Flow requires login. Please sign in on the Flow tab.", "warning");
+    chrome.runtime.sendMessage({ action: "SHOW_LOGIN_MODAL" }).catch(() => { });
+
+    try {
+      await waitForFlowLogin(flowTab);
+    } catch (e) {
+      chrome.runtime.sendMessage({ action: "HIDE_LOGIN_MODAL" }).catch(() => { });
+      throw new Error("LOGIN_REQUIRED: " + (e as Error).message);
+    }
+
+    chrome.runtime.sendMessage({ action: "HIDE_LOGIN_MODAL" }).catch(() => { });
+    sendLogToPopup("✓ Login detected. Continuing...", "success");
+    await waitForTabsReady(flowTab);
   }
-  sendLogToPopup('🖱️ Clicking New Project...', 'info')
-  const results = await chrome.tabs.sendMessage(tabId, { action: 'CLICK_NEW_PROJECT' })
-  if (!results?.success) throw new Error('Failed to click New Project button')
-  await waitForProjectUrl(tabId, 30000); await sleep(2000)
-  sendLogToPopup('✅ New project opened', 'success')
+
+  // Verify content script is ready
+  await verifyContentScriptReady(flowTab);
+
+  // Click New Project → triggers navigation to project URL
+  sendLogToPopup("🆕 Creating new Flow project...", "info");
+  await clickNewProject(flowTab);
+
+  // Wait for the tab to arrive at the project URL
+  await waitForProjectUrl(flowTab);
+  await waitForTabsReady(flowTab);
+  await verifyContentScriptReady(flowTab);
+
+  sendLogToPopup("✓ Flow project page ready", "success");
 }
+
+async function updateFlowTab() {
+  sendLogToPopup("🔄 Creating new Flow project for next image...", "info");
+  if (!flowTab) return;
+
+  chrome.tabs.update(flowTab, { url: FLOW_BASE_URL });
+  await waitForTabsReady(flowTab);
+  await verifyContentScriptReady(flowTab);
+
+  await clickNewProject(flowTab);
+
+  await waitForProjectUrl(flowTab);
+  await waitForTabsReady(flowTab);
+  await verifyContentScriptReady(flowTab);
+
+  sendLogToPopup("✓ Flow project page ready", "success");
+}
+
+async function closeTabs() {
+  if (flowTab) {
+    chrome.tabs.remove(flowTab).catch(() => { });
+    flowTab = undefined;
+  }
+}
+
+function waitForTabsReady(tabId: number, { timeout = 60000, pollInterval = 1000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+
+    async function checkTabs() {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (!tab || tab.status !== "complete") return retry();
+        resolve(true);
+      } catch (err) {
+        return retry();
+      }
+    }
+
+    function retry() {
+      if (Date.now() - start > timeout) {
+        reject(new Error("Timeout: Tab did not become ready"));
+        return;
+      }
+      setTimeout(checkTabs, pollInterval);
+    }
+
+    checkTabs();
+  });
+}
+
+function generateKey() {
+  return `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function verifyContentScriptReady(tabId: number, maxRetries = 10) {
+  for (let i = 0; i < maxRetries; i++) {
+    try {
+      const response = await chrome.tabs.sendMessage(tabId, { action: "CHECK_TAB_READY" });
+      if (response && response.ready) {
+        sendLogToPopup("✓ Content script ready", "info");
+        return true;
+      }
+    } catch (error) {
+      // Content script not ready yet
+    }
+    await sleep(500);
+  }
+  throw new Error("Content script failed to load");
+}
+
+// ----------------------------------------------------------------------------
+// MAIN PROCESSING LOOP
+// ----------------------------------------------------------------------------
 
 async function processNextImage(): Promise<void> {
-  if (!isRunning) return
-  if (currentImageIndex >= totalImages) { await handleGenerationComplete(); return }
-  sendProgressToPopup(currentImageIndex, totalImages)
-  sendLogToPopup(`\n🖼️ Processing image ${currentImageIndex + 1}/${totalImages}...`, 'info')
-  try {
-    const tabId = await ensureFlowTab(); await navigateToNewProject(tabId)
-    const { images, prompts } = await getStorageDataSafely(currentImageIndex)
-    const image = images[currentImageIndex] as Record<string, string>
-    const effectiveModel = MODEL_FALLBACK_SEQUENCE[currentModelIndex]
-    const config = currentConfig ? { ...currentConfig, aiModel: effectiveModel } : { aiModel: effectiveModel }
-    await chrome.tabs.sendMessage(tabId, {
-      action: 'GENERATE_IMAGE_BATCH',
-      data: { image, imageName: image.name, imageIndex: currentImageIndex, prompts: Array.isArray(prompts) ? prompts : [], config, isFirst: true, key: `img_${currentImageIndex}` },
-    })
-  } catch (error) {
-    sendLogToPopup(`❌ Error processing image ${currentImageIndex + 1}: ${(error as Error).message}`, 'error')
-    currentImageIndex++; await saveProgress(); await processNextImage()
+  const MAX_RETRIES_PER_IMAGE = 3;
+  const failedImages: Array<{ index: number, error: string }> = [];
+  let localCount = 1;
+  while (true) {
+    // Stop condition
+    if (!isRunning || currentImageIndex >= totalImages) {
+      await chrome.storage.local.remove('progress');
+
+      if (failedImages.length > 0) {
+        sendLogToPopup(
+          `\n⚠️ Summary: ${failedImages.length} image(s) failed:\n${failedImages.map(f => `  • Image ${f.index + 1}: ${f.error}`).join('\n')}`,
+          "warning",
+        );
+      }
+
+      sendLogToPopup("🎉 All images processed!", "success");
+      chrome.runtime.sendMessage({ action: "COMPLETE" }).catch(() => { });
+      stopGeneration(true);
+      return;
+    }
+
+    const imageNumber = currentImageIndex + 1;
+    let imageSuccess = false;
+    let lastError: Error | null = null;
+
+    sendLogToPopup(`\n${"=".repeat(50)}`, "info");
+    sendLogToPopup(`🖼️  PROCESSING IMAGE ${imageNumber}/${totalImages}`, "success");
+    sendLogToPopup(`${"=".repeat(50)}`, "info");
+    chrome.runtime.sendMessage({ action: "STATUS", text: `Processing image ${imageNumber}/${totalImages}...` }).catch(() => { });
+
+    // RETRY LOOP for each image
+    for (let retry = 0; retry < MAX_RETRIES_PER_IMAGE; retry++) {
+      try {
+        if (retry > 0) {
+          sendLogToPopup(`🔄 Retry ${retry}/${MAX_RETRIES_PER_IMAGE - 1} for image ${imageNumber}`, "warning");
+          await closeTabs();
+        }
+
+        if (!flowTab) {
+          await closeTabs();
+          await openFlowTab();
+        } else {
+          await updateFlowTab();
+        }
+
+        const { images, prompts } = await getStorageDataSafely(currentImageIndex);
+        const currentImage = images[currentImageIndex] as Record<string, string>;
+        const tabId = flowTab as number;
+
+        const key = generateKey();
+        const taskKey = `task_${key}`;
+
+        sendLogToPopup(`\n🧪 Processing batch of ${promptCounts} prompt(s)...`, "info");
+
+        await chrome.storage.session.set({
+          [taskKey]: {
+            tabId,
+            imageIndex: currentImageIndex,
+            totalPrompts: promptCounts,
+            status: "pending",
+            createdAt: Date.now(),
+          },
+        });
+
+        if (pendingFallbackRetry && currentConfig) {
+          const currentModel = currentConfig.aiModel as string;
+          const newModal = currentModel === "nano banana pro" ? "nano banana 2" : "imagen 4";
+          currentConfig.aiModel = newModal;
+        }
+
+        chrome.tabs.sendMessage(tabId, {
+          action: "GENERATE_IMAGE_BATCH",
+          data: {
+            image: currentImage,
+            prompts: Array.isArray(prompts) ? prompts : [],
+            imageIndex: currentImageIndex,
+            imageName: currentImage.name,
+            key,
+            config: currentConfig,
+            isFirst: localCount === 1 || pendingFallbackRetry,
+          },
+        });
+
+        if (pendingFallbackRetry) {
+          pendingFallbackRetry = false;
+        }
+
+        const result = await waitForTask(key);
+
+        if (!result.success) {
+          throw new Error(result.error || "Batch processing failed");
+        } else {
+          sendLogToPopup(`✅ Batch complete! (${promptCounts} variations)`, "success");
+        }
+
+        await clearSessionTasks();
+        imageSuccess = true;
+        localCount++;
+        sendProgressToPopup(currentImageIndex + 1, totalImages);
+        break; // Success — exit retry loop
+
+      } catch (error) {
+        lastError = error as Error;
+        sendLogToPopup(`⚠️ Attempt ${retry + 1} failed: ${(error as Error).message}`, "warning");
+
+        if ((error as Error).message.includes("LOGIN_REQUIRED")) {
+          sendLogToPopup("❌ Fatal error: Login required. Please log in and restart.", "error");
+          chrome.runtime.sendMessage({ action: "ERROR", text: "Please log into Google and restart generation" }).catch(() => { });
+          stopGeneration();
+          return;
+        }
+
+        if (retry < MAX_RETRIES_PER_IMAGE - 1) {
+          const backoffTime = 5000;
+          sendLogToPopup(`⏳ Waiting ${backoffTime}ms before retry...`, "info");
+          await sleep(backoffTime);
+          localCount++;
+        }
+      }
+    }
+
+    // After all retries
+    if (!imageSuccess) {
+      failedImages.push({
+        index: currentImageIndex,
+        error: lastError?.message || "Unknown error"
+      });
+      sendLogToPopup(`❌ Image ${imageNumber} failed after ${MAX_RETRIES_PER_IMAGE} attempts. Continuing to next image...`, "error");
+    }
+
+    if (pendingFallbackRetry) {
+      sendLogToPopup(`🔁 Retrying same image (index ${currentImageIndex + 1}) with lower model...`, "warning");
+    } else {
+      currentImageIndex++;
+    }
+    
+    await saveProgress();
+
+    if (currentImageIndex < totalImages) {
+      sendLogToPopup("⏳ Preparing for next image...", "info");
+      await sleep(3000);
+    }
   }
+}
+
+function waitForTask(key: string): Promise<{ success: boolean; error?: string }> {
+  return new Promise((resolve) => {
+    const taskKey = `task_${key}`;
+    const interval = setInterval(async () => {
+      const result = await chrome.storage.session.get(taskKey);
+      const task = result[taskKey] as Record<string, unknown>;
+      if (task?.status === "done") {
+        clearInterval(interval);
+        resolve({ success: true });
+      }
+      if (task?.status === "error") {
+        clearInterval(interval);
+        resolve({ success: false, error: task.error as string });
+      }
+    }, 1000);
+  });
+}
+
+async function stopGeneration(skipSave = false): Promise<void> {
+  if (!skipSave) {
+    await saveProgress();
+  }
+  await closeTabs();
+  await clearSessionTasks();
+  sendLogToPopup("⏹️  Bot stopped", "warning");
+  isRunning = false;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sendProgressToPopup(current: number, total: number): void {
+  chrome.runtime.sendMessage({ action: "PROGRESS_UPDATE", current, total }).catch(() => { });
+}
+
+function sendLogToPopup(text: string, type = "info"): void {
+  chrome.runtime.sendMessage({ action: "LOG", text: text, type: type }).catch(() => { });
 }
 
 async function handleTaskComplete(data: Record<string, unknown>): Promise<void> {
-  const fallbackResult = data?.fallbackResult as string | null
-  if (fallbackResult === 'RETRY_SAME') {
+  if (data.fallbackResult) {
+    const reason = data.fallbackResult as string;
     if (currentModelIndex < MODEL_FALLBACK_SEQUENCE.length - 1) {
-      currentModelIndex++; sendLogToPopup(`🔀 Falling back to ${MODEL_FALLBACK_SEQUENCE[currentModelIndex]} — retrying...`, 'warning'); pendingFallbackRetry = true
-    } else { sendLogToPopup('⚠️ All models exhausted — skipping', 'warning'); currentImageIndex++; pendingFallbackRetry = false }
-  } else if (fallbackResult === 'SKIP_TO_NEXT') {
-    if (currentModelIndex < MODEL_FALLBACK_SEQUENCE.length - 1) { currentModelIndex++; sendLogToPopup(`🔀 Switching to ${MODEL_FALLBACK_SEQUENCE[currentModelIndex]} for next images`, 'warning') }
-    currentImageIndex++; pendingFallbackRetry = false
-  } else { currentImageIndex++; pendingFallbackRetry = false }
-  sendProgressToPopup(currentImageIndex, totalImages); await saveProgress(); await processNextImage()
+      currentModelIndex++;
+      const newModel = MODEL_FALLBACK_SEQUENCE[currentModelIndex];
+      if (currentConfig) currentConfig = { ...currentConfig, aiModel: newModel };
+      sendLogToPopup(`⚠️ Rate limit hit. Auto-switching model to: ${newModel.toUpperCase()}`, "warning");
+      if (reason === "RETRY_SAME") {
+        pendingFallbackRetry = true;
+        sendLogToPopup(`🔁 Will retry same image with ${newModel}`, "warning");
+      } else {
+        sendLogToPopup(`⏭️ Will continue to next image with ${newModel}`, "info");
+      }
+    } else {
+      sendLogToPopup(`ℹ️ Rate limit hit but already on last model (${MODEL_FALLBACK_SEQUENCE[currentModelIndex]}). Continuing...`, "warning");
+    }
+  }
+
+  const taskKey = `task_${data.key}`;
+  await chrome.storage.session.set({
+    [taskKey]: { status: "done", completedAt: Date.now() },
+  });
 }
 
 async function handleTaskError(data: Record<string, unknown>, error: Record<string, string>): Promise<void> {
-  const msg = error?.message || 'Unknown error'
-  if (msg.includes('LOGIN_REQUIRED')) {
-    sendLogToPopup('🔐 Login required...', 'warning'); chrome.runtime.sendMessage({ action: 'SHOW_LOGIN_MODAL' })
-    try { const tabId = await ensureFlowTab(); await waitForFlowLogin(tabId); chrome.runtime.sendMessage({ action: 'HIDE_LOGIN_MODAL' }); sendLogToPopup('✅ Logged in — retrying...', 'success'); await processNextImage() }
-    catch (e) { sendLogToPopup(`❌ Login failed: ${(e as Error).message}`, 'error'); stopGeneration() }
-    return
-  }
-  sendLogToPopup(`❌ Error on image ${(data?.imageIndex as number) + 1}: ${msg}`, 'error')
-  currentImageIndex++; await saveProgress(); await processNextImage()
+  const taskKey = `task_${data.key}`;
+  await chrome.storage.session.set({
+    [taskKey]: {
+      status: "error",
+      error: error?.message || "Unknown error",
+      completedAt: Date.now(),
+    },
+  });
 }
 
-async function handleGenerationComplete(): Promise<void> {
-  isRunning = false; await chrome.storage.local.remove('progress')
-  sendLogToPopup('🎉 All images processed!', 'success'); chrome.runtime.sendMessage({ action: 'COMPLETE' }).catch(() => { })
+async function clearSessionTasks(): Promise<void> {
+  const all = await chrome.storage.session.get(null);
+  const taskKeys = Object.keys(all).filter((k) => k.startsWith("task_"));
+  await chrome.storage.session.remove(taskKeys);
 }
-
-function stopGeneration(): void { isRunning = false; saveProgress(); sendLogToPopup('⏹️ Generation stopped', 'warning') }
 
 async function saveProgress(): Promise<void> {
-  await chrome.storage.local.set({ progress: { currentImageIndex, totalImages, status: isRunning ? 'running' : 'paused', modelIndex: currentModelIndex } })
+  await chrome.storage.local.set({
+    progress: {
+      currentImageIndex,
+      totalImages,
+      promptCounts,
+      status: isRunning ? "running" : "stopped",
+      modelIndex: currentModelIndex
+    },
+  });
 }
 
 async function loadProgress(): Promise<Record<string, unknown> | null> {
-  const stored = await chrome.storage.local.get('progress')
-  return (stored.progress as Record<string, unknown>) || null
+  const { progress } = await chrome.storage.local.get("progress");
+  return progress as Record<string, unknown> || null;
 }
-
-function sendLogToPopup(text: string, type = 'info'): void { chrome.runtime.sendMessage({ action: 'LOG', text, type }).catch(() => { }) }
-function sendProgressToPopup(current: number, total: number): void { chrome.runtime.sendMessage({ action: 'PROGRESS_UPDATE', current, total }).catch(() => { }) }
-function sleep(ms: number): Promise<void> { return new Promise(r => setTimeout(r, ms)) }
 
 export { }
