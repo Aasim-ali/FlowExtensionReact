@@ -100,7 +100,6 @@ interface GenerationData {
 
 class FlowProvider extends AutomationProvider {
   private SELECTORS = {
-    newProjectButton: '//button[contains(translate(., "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "new project")]',
     fileDropArea: '//div[@data-testid="virtuoso-scroller"]',
     generatedImage: 'img[alt="Generated image"]',
     configTrigger: '//button[@aria-haspopup="menu" and contains(translate(., "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"), "x")]',
@@ -108,10 +107,8 @@ class FlowProvider extends AutomationProvider {
     modelMenuItem: '[role="menuitem"]',
     promptInput: '//div[@data-slate-editor="true" or @contenteditable="true"]',
     submitButton: '//button[.//i[contains(text(), "arrow_forward")]]',
-    imageContainer: '//div[@data-testid="virtuoso-scroller"]',
     plusButton: '//button[.//i[contains(text(), "add_2")]]',
     failedImage: '//div[@data-tile-id][.//i[contains(@class, "google-symbols") and text()="warning"] and .//div[text()="Failed"] and not(ancestor::div[@data-tile-id])]',
-    retryButton: '//button[.//i[contains(text(), "refresh")]]',
     imageSelectionBox: '//div[@data-index="0" and @data-item-index="0" and @data-known-size="56"]',
     downloadQualityButtons: '//button[@role="menuitem"][contains(., "1K") or contains(., "2K") or contains(., "4K")]',
     downloadModalButton: '//div[@role="menuitem"]//div[contains(text(), "Download")]',

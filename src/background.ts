@@ -78,10 +78,33 @@ const INJECTED_HELPERS = () => {
     // @ts-ignore
     radixClick: (el) => {
       if (!el) return
-      const opts = { bubbles: true, cancelable: true, composed: true, isPrimary: true }
-      el.dispatchEvent(new PointerEvent('pointerover', opts)); el.dispatchEvent(new PointerEvent('pointerenter', opts))
-      el.dispatchEvent(new PointerEvent('pointerdown', opts)); el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
-      el.dispatchEvent(new PointerEvent('pointerup', opts)); el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true })); el.click()
+      const rect = el.getBoundingClientRect()
+      const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2
+      const pOpts = { bubbles: true, cancelable: true, composed: true, isPrimary: true, clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse' }
+      const mOpts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, button: 0, buttons: 1 }
+      el.dispatchEvent(new PointerEvent('pointerover', pOpts))
+      el.dispatchEvent(new PointerEvent('pointerenter', pOpts))
+      el.dispatchEvent(new MouseEvent('mouseover', mOpts))
+      el.dispatchEvent(new MouseEvent('mouseenter', mOpts))
+      el.dispatchEvent(new PointerEvent('pointerdown', pOpts))
+      el.dispatchEvent(new MouseEvent('mousedown', mOpts))
+      el.dispatchEvent(new PointerEvent('pointerup', pOpts))
+      el.dispatchEvent(new MouseEvent('mouseup', mOpts))
+      el.dispatchEvent(new MouseEvent('click', mOpts))
+      el.click()
+    },
+    // @ts-ignore
+    forceClick: (el) => {
+      if (!el) return
+      // Strategy 1: React fiber direct call
+      const fiberKey = Object.keys(el).find(k => k.startsWith('__reactFiber') || k.startsWith('__reactInternalInstance'))
+      const propsKey = Object.keys(el).find(k => k.startsWith('__reactProps'))
+      if (propsKey && el[propsKey]?.onClick) {
+        try { el[propsKey].onClick({ type: 'click', target: el, currentTarget: el, bubbles: true, cancelable: true, defaultPrevented: false, preventDefault: () => {}, stopPropagation: () => {}, nativeEvent: { isTrusted: true }, isTrusted: true }) } catch(e) {}
+      }
+      // Strategy 2: radixClick
+      // @ts-ignore
+      window.FlowBotHelpers.radixClick(el)
     },
     // @ts-ignore
     rightClick: (el) => { if (!el) return; el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, buttons: 2 })) },
@@ -120,7 +143,12 @@ const ScriptingAPI = {
     return this.run(tabId, async (sel) => {
       // @ts-ignore
       const els = await window.FlowBotHelpers.waitForMany(sel, 10000)
-      if (els && els.length > 0) els[0].click()
+      console.log("Found els", els)
+      if (!els || els.length === 0) { console.warn('No elements found for selector:', sel); return }
+      const el = els[0]
+      // @ts-ignore
+      window.FlowBotHelpers.forceClick(el)
+      console.log("Send Button Clicked via forceClick")
     }, [selector])
   },
 
